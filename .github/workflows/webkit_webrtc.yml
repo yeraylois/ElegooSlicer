@@ -1,0 +1,277 @@
+name: ElegooSlicer with native WebRTC (manual)
+
+on:
+  push:
+    branches:
+      - webkit-webrtc-native
+    paths-ignore:
+      - .github/workflows/webkit_webrtc.yml
+  workflow_dispatch:
+    inputs:
+      webkit_run_id:
+        description: Reuse the WebKit runtime artifact from a previous run
+        required: false
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  WEBKIT_REVISION: b0a65b7bfa68c498331f4cfd19f32855b2fc83a9
+  CCACHE_DIR: /mnt/ccache
+  CCACHE_MAXSIZE: 6G
+
+jobs:
+  webkit:
+    if: ${{ inputs.webkit_run_id == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    container:
+      image: ubuntu:24.04
+      volumes:
+        - /mnt:/mnt
+    steps:
+      - name: Install build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          apt-get update
+          apt-get build-dep -y webkit2gtk
+          apt-get install -y ccache curl git nasm xz-utils zstd flite1-dev libasound2-dev libevent-dev libopus-dev libssl-dev
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: /mnt/ccache
+          key: webkit-libwebrtc-${{ env.WEBKIT_REVISION }}-ubuntu-24.04-${{ github.run_id }}
+          restore-keys: |
+            webkit-libwebrtc-ubuntu-24.04-
+            webkit-2.52.6-ubuntu-24.04-
+
+      - name: Fetch and patch WebKit source
+        run: |
+          source_dir="/mnt/webkit-${WEBKIT_REVISION}"
+          mkdir -p "$source_dir"
+          git -C "$source_dir" init
+          git -C "$source_dir" remote add origin https://github.com/WebKit/WebKit.git
+          git -C "$source_dir" fetch --depth=1 --filter=blob:none origin "$WEBKIT_REVISION"
+          git -C "$source_dir" sparse-checkout init --cone
+          git -C "$source_dir" sparse-checkout set Source Tools
+          git -C "$source_dir" checkout --detach FETCH_HEAD
+          test "$(git -C "$source_dir" rev-parse HEAD)" = "$WEBKIT_REVISION"
+          cd "$source_dir"
+          sed -i 's/^WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEB_RTC PRIVATE .*)$/WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEB_RTC PRIVATE ON)/' Source/cmake/OptionsGTK.cmake
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source = Path("Source/WebKit/Shared/glib/ProcessExecutablePathGLib.cpp")
+          text = source.read_text()
+          old = '#if ENABLE(DEVELOPER_MODE)\n    static const char* execDirectory = g_getenv("WEBKIT_EXEC_PATH");'
+          new = '    static const char* execDirectory = g_getenv("WEBKIT_EXEC_PATH");'
+          if text.count(old) != 1:
+              raise SystemExit("Expected one WebKit process-path block")
+          text = text.replace(old, new, 1)
+          old = '    static String executablePath = getExecutablePath();'
+          if text.count(old) != 1:
+              raise SystemExit("Expected one developer-mode executable path")
+          source.write_text(text.replace(old, '#if ENABLE(DEVELOPER_MODE)\n' + old, 1))
+
+          source = Path("Source/ThirdParty/libwebrtc/CMakeLists.txt")
+          text = source.read_text()
+          old = "target_include_directories(vpx PRIVATE ${vpx_INCLUDE_DIRECTORIES})\n"
+          new = old + "target_include_directories(webrtc PRIVATE ${vpx_INCLUDE_DIRECTORIES})\n"
+          if text.count(old) != 1:
+              raise SystemExit("Expected one libvpx target include block")
+          source.write_text(text.replace(old, new, 1))
+          PY
+          grep -q '^WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_WEB_RTC PRIVATE ON)$' Source/cmake/OptionsGTK.cmake
+          grep -q 'g_getenv("WEBKIT_EXEC_PATH")' Source/WebKit/Shared/glib/ProcessExecutablePathGLib.cpp
+          grep -q 'SET_AND_EXPOSE_TO_BUILD(USE_LIBWEBRTC TRUE)' Source/cmake/GStreamerChecks.cmake
+          grep -Fq 'target_include_directories(webrtc PRIVATE ${vpx_INCLUDE_DIRECTORIES})' Source/ThirdParty/libwebrtc/CMakeLists.txt
+
+      - name: Configure
+        run: |
+          cmake -S "/mnt/webkit-${WEBKIT_REVISION}" -B /mnt/build -G Ninja \
+            -DPORT=GTK -DCMAKE_BUILD_TYPE=Release \
+            -DUSE_GTK4=OFF -DUSE_LIBBACKTRACE=OFF \
+            -DENABLE_WEB_RTC=ON -DENABLE_MEDIA_STREAM=ON \
+            -DENABLE_DOCUMENTATION=OFF -DENABLE_INTROSPECTION=OFF -DENABLE_MINIBROWSER=OFF \
+            -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib/x86_64-linux-gnu \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          grep -q '^#define ENABLE_WEB_RTC 1$' /mnt/build/cmakeconfig.h
+          grep -q '^#define ENABLE_MEDIA_STREAM 1$' /mnt/build/cmakeconfig.h
+          grep -q '^#define USE_LIBWEBRTC 1$' /mnt/build/cmakeconfig.h
+
+      - name: Build
+        run: |
+          rc=0
+          timeout --signal=INT 320m ninja -C /mnt/build -j4 || rc=$?
+          ccache -s
+          exit $rc
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: /mnt/ccache
+          key: webkit-libwebrtc-${{ env.WEBKIT_REVISION }}-ubuntu-24.04-${{ github.run_id }}
+
+      - name: Package WebKit runtime
+        run: |
+          DESTDIR=/mnt/stage ninja -C /mnt/build install
+          lib=/mnt/stage/usr/lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so.0
+          grep -c RTCPeerConnection "$lib"
+          grep -aFq WEBKIT_EXEC_PATH "$lib"
+          tar -czf "/mnt/webkit2gtk-4.1-libwebrtc-${WEBKIT_REVISION}-ubuntu24.04.tar.gz" -C /mnt/stage .
+
+      - name: Upload WebKit runtime
+        uses: actions/upload-artifact@v7
+        with:
+          name: webkit2gtk-4.1-libwebrtc-${{ env.WEBKIT_REVISION }}-ubuntu24.04
+          path: /mnt/webkit2gtk-4.1-libwebrtc-${{ env.WEBKIT_REVISION }}-ubuntu24.04.tar.gz
+          retention-days: 30
+
+  appimage:
+    needs: webkit
+    if: ${{ always() && (needs.webkit.result == 'success' || inputs.webkit_run_id != '') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          lfs: 'true'
+
+      - name: Restore cached deps
+        id: cached-deps
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ github.workspace }}/deps/build/ElegooSlicer_dep
+          key: linux-clang-cache-orcaslicer_deps-build-${{ hashFiles('deps/**') }}
+
+      - name: Fetch elegoo-link sources
+        run: git clone --depth 1 https://github.com/ELEGOO-3D/elegoo-link.git deps/build/dep_elegoolink-prefix/src/dep_elegoolink
+
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~4.3.0"
+          useLocalCache: true
+          useCloudCache: true
+
+      - name: Install build dependencies
+        uses: ./.github/actions/apt-install-deps
+
+      - name: Install WebRTC runtime packages
+        run: sudo apt-get install -y gstreamer1.0-plugins-bad gstreamer1.0-tools libasound2-dev libevent-dev libopus-dev libicu74 libjxl0.7 libavif16
+
+      - name: Build deps on cache miss
+        if: steps.cached-deps.outputs.cache-hit != 'true'
+        env:
+          ORCA_DEPS_BUILD_JOBS: 2
+        run: ./build_linux.sh -drlL
+
+      - name: Save deps cache
+        if: steps.cached-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}/deps/build/ElegooSlicer_dep
+          key: ${{ steps.cached-deps.outputs.cache-primary-key }}
+
+      - name: Download WebKit runtime
+        uses: actions/download-artifact@v7
+        with:
+          name: webkit2gtk-4.1-libwebrtc-${{ env.WEBKIT_REVISION }}-ubuntu24.04
+          path: webkit-runtime
+          run-id: ${{ inputs.webkit_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Build slicer with horizontal wheel
+        run: ORCA_BUNDLE_DESKTOP_STACK=1 ./build_linux.sh -sirlLw
+
+      - name: Bundle WebKitGTK into AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          runtime="$GITHUB_WORKSPACE/webkit-runtime"
+          tar -xzf "$runtime/webkit2gtk-4.1-libwebrtc-${WEBKIT_REVISION}-ubuntu24.04.tar.gz" -C "$runtime"
+          echo "Unpacked the WebKit runtime"
+          runtime="$runtime/usr"
+          image="$(find build -maxdepth 1 -type f -name 'ElegooSlicer*.AppImage' -print -quit)"
+          test -n "$image"
+          echo "Selected slicer image: $image"
+          mkdir -p native-image
+          (cd native-image && "$GITHUB_WORKSPACE/$image" --appimage-extract)
+          appdir="$GITHUB_WORKSPACE/native-image/squashfs-root"
+          echo "Extracted the slicer AppDir"
+          test -f "$appdir/resources/plugins/elegoolink/web/cloud_service_web/index.html"
+          test -f "$appdir/resources/plugins/elegoolink/web/lan_service_web/index.html"
+          echo "Verified camera web assets"
+          mkdir -p "$appdir/lib/webkit2gtk-4.1"
+          cp -a "$runtime/lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so"* "$appdir/lib/"
+          cp -a "$runtime/lib/x86_64-linux-gnu/libjavascriptcoregtk-4.1.so"* "$appdir/lib/"
+          cp -a "$runtime/lib/x86_64-linux-gnu/webkit2gtk-4.1/injected-bundle" "$appdir/lib/webkit2gtk-4.1/"
+          cp -a "$runtime/libexec/webkit2gtk-4.1/." "$appdir/lib/webkit2gtk-4.1/"
+          test -x "$appdir/lib/webkit2gtk-4.1/WebKitNetworkProcess"
+          test -x "$appdir/lib/webkit2gtk-4.1/WebKitWebProcess"
+          grep -q 'WEBKIT_EXEC_PATH=.*APPDIR/lib/webkit2gtk-4.1' "$appdir/libexec/elegoo-slicer-env"
+
+          gst_plugin_dir="$appdir/lib/gstreamer-1.0"
+          for plugin in libgstopenh264.so libgstvideoparsersbad.so; do
+            source_plugin="/usr/lib/x86_64-linux-gnu/gstreamer-1.0/$plugin"
+            test -f "$source_plugin"
+            cp -Lf "$source_plugin" "$gst_plugin_dir/$plugin"
+          done
+          echo "Bundled H.264 decoder and parser plugins"
+
+          source "$GITHUB_WORKSPACE/scripts/appimage_lib_policy.sh"
+          appdir_ld_library_path="$appdir/lib:$appdir/lib/orca-runtime:$appdir/bin"
+          while IFS= read -r -d '' target; do
+            appimage_is_elf_file "$target" || continue
+            dependencies="$(LD_LIBRARY_PATH="$appdir_ld_library_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$target")"
+            if grep -q 'not found' <<< "$dependencies"; then
+              printf '%s\n' "$dependencies" | grep 'not found'
+              exit 1
+            fi
+            while read -r soname arrow path _; do
+              [[ "$arrow" == '=>' && "$path" == /* ]] || continue
+              [[ "$path" == "$appdir/"* ]] && continue
+              appimage_is_host_library "$soname" && continue
+              cp -Lf "$path" "$appdir/lib/$soname"
+            done <<< "$dependencies"
+          done < <(
+            find "$appdir/lib/webkit2gtk-4.1" -type f -print0
+            find "$appdir/lib" -maxdepth 1 -type f \
+              \( -name 'libwebkit2gtk-4.1.so*' -o -name 'libjavascriptcoregtk-4.1.so*' \) -print0
+            find "$gst_plugin_dir" -type f \
+              \( -name 'libgstopenh264.so' -o -name 'libgstvideoparsersbad.so' \) -print0
+          )
+
+          bash "$GITHUB_WORKSPACE/scripts/check_appimage_libs.sh" "$appdir" "$appdir/bin/elegoo-slicer"
+          echo "Verified AppImage library dependencies"
+          gst_registry_dir="$(mktemp -d)"
+          trap 'rm -rf "$gst_registry_dir"' EXIT
+          for element in h264parse openh264dec; do
+            if ! GST_REGISTRY="$gst_registry_dir/registry.bin" \
+            GST_PLUGIN_SYSTEM_PATH= \
+            GST_PLUGIN_PATH="$gst_plugin_dir" \
+            GST_PLUGIN_SCANNER="$appdir/libexec/gstreamer-1.0/gst-plugin-scanner" \
+            LD_LIBRARY_PATH="$appdir_ld_library_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+              gst-inspect-1.0 "$element" >/dev/null; then
+              echo "Missing bundled GStreamer element: $element" >&2
+              exit 1
+            fi
+          done
+          rm -rf "$gst_registry_dir"
+          trap - EXIT
+          echo "Verified bundled H.264 decoder and parser"
+          chmod -R a+rX "$appdir"
+          ARCH=x86_64 build/appimagetool.AppImage --appimage-extract-and-run "$appdir" build/ElegooSlicer_Linux_WebRTC_Wheel.AppImage
+          echo "Created the native WebRTC AppImage"
+          chmod +x build/ElegooSlicer_Linux_WebRTC_Wheel.AppImage
+
+      - name: Upload native WebRTC AppImage
+        uses: actions/upload-artifact@v7
+        with:
+          name: ElegooSlicer_Linux_WebRTC_Wheel_${{ github.sha }}
+          path: build/ElegooSlicer_Linux_WebRTC_Wheel.AppImage
+          if-no-files-found: error
+          retention-days: 30
